@@ -124,23 +124,21 @@ def _parse_lines(lines: list, num_pages: int) -> dict:
                     form_data[field] = m.group(1)
 
         if "6.Problema" in line:
-            # problema_part = line.split("6.Problema")[1]
-            # matches = re.findall(r"([A-Za-z])\s+(\d+)", problema_part)
-            # if matches:
-            #     form_data["llamante_problema"] = " ".join(f"{l} {n}" for l, n in matches)
-            # for pattern, field in [
-            #     (r"7\.Naturaleza\s+(\d+)(?:\s+8\.|$)", "llamante_naturaleza"),
-            #     (r"8\.\s*Inicio\s+(\d+)(?:\s|$)", "llamante_inicio"),
-            # ]:
-            #     m = re.search(pattern, line)
-            #     if m:
-            #         form_data[field] = m.group(1)
             problema_part = line.split("6.Problema")[1]
             # stop before field 7
             problema_part = re.split(r'7\.Naturaleza', problema_part)[0]
             matches = re.findall(r"([A-Za-z])\s+(\d+)", problema_part)
             if matches:
                 form_data["llamante_problema"] = " ".join(f"{l.upper()} {n}" for l, n in matches)
+
+            # fields 7 and 8 share the 6.Problema line
+            for pattern, field in [
+                (r"7\.\s*Naturaleza\s*(\d+)(?=\s+8\.|\s*$)", "llamante_naturaleza"),
+                (r"8\.\s*Inicio\s*(\d+)(?=\s|$)", "llamante_inicio"),
+            ]:
+                m = re.search(pattern, line)
+                if m:
+                    form_data[field] = m.group(1)
 
         if any(f in line for f in ["9.Actitud ante el orientador", "10.Presentación", "11.Paralenguaje"]):
             for pattern, field in [
