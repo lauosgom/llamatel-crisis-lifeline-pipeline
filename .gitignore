@@ -46,3 +46,5 @@ terraform.rc
 *.json
 
 *.env
+# PDFs (sample/real call forms)
+*.pdf
