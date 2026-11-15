@@ -31,6 +31,30 @@ def test_missing_values_stay_none():
     assert d["llamante_inicio"] is None
 
 
+def test_blank_form_t_1975():
+    # lines from data/T-1975.pdf: labels present, no values for 7 and 8
+    d = _parse(
+        "1.Sexo 1 2.Edad 4 3.E. civil 4.Convive 5.Asiduidad",
+        "6.Problema P   8         7.Naturaleza 8.Inicio",
+        "9.Actitud ante el orientador 10.Presentación 11.Paralenguaje",
+    )
+    assert d["llamante_problema"] == "P 8"
+    assert d["llamante_naturaleza"] is None
+    assert d["llamante_inicio"] is None
+
+
+def test_blank_form_v_723():
+    # lines from data/v-723.pdf
+    d = _parse(
+        "(CAMBIAR) LLAMANTE HABITUAL:  Ficha Borrada",
+        "6.Problema F   8         7.Naturaleza 8.Inicio",
+        "9.Actitud ante el orientador 10.Presentación 11.Paralenguaje",
+    )
+    assert d["llamante_problema"] == "F 8"
+    assert d["llamante_naturaleza"] is None
+    assert d["llamante_inicio"] is None
+
+
 @pytest.mark.xfail(
     reason="fields 7/8 on a different line than 6.Problema are not handled yet",
     strict=True,
