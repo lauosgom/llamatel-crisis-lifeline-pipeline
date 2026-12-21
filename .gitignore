@@ -48,3 +48,6 @@ terraform.rc
 *.env
 # PDFs (sample/real call forms)
 *.pdf
+
+# downloaded blank-form PDFs for inspection
+blank_pdfs/
