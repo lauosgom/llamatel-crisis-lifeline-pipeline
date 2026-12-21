@@ -9,7 +9,7 @@ only where they are still NULL. Nothing else in the row is touched
 (imported_at, gcs_path, ... stay as they are).
 
 Dry run by default (reads only, writes nothing):
-    uv run python warehouse/backfill_naturaleza_inicio.py --since 2026-05-05
+    uv run --active python warehouse/backfill_naturaleza_inicio.py --since 2026-05-05 --credentials /path/to/credentials.json
 
 Apply (after taking a backup, e.g. `bq cp raw.llamatel-llamadas raw.llamatel-llamadas_bak`):
     uv run python warehouse/backfill_naturaleza_inicio.py --since 2026-05-05 --apply
@@ -24,16 +24,32 @@ import tempfile
 from datetime import datetime, timezone
 
 import pandas as pd
-from google.cloud import bigquery
+from google.cloud import bigquery, storage
+from google.oauth2 import service_account
 
-from config.settings import GCP_PROJECT_ID, BQ_DATASET_RAW, BQ_TABLE_CALLS, GCS_BUCKET_NAME, GCS_PDF_PREFIX
+from config.settings import GCP_PROJECT_ID, BQ_DATASET_RAW, BQ_TABLE_CALLS, BQ_LOCATION, GCS_BUCKET_NAME, GCS_PDF_PREFIX
 from ingestion.extractor import extract
-from ingestion.uploader import _get_client as _get_gcs_client
-from warehouse.loader import _get_client as _get_bq_client
 
 TARGET = f"{GCP_PROJECT_ID}.{BQ_DATASET_RAW}.{BQ_TABLE_CALLS}"
 STAGING = f"{GCP_PROJECT_ID}.{BQ_DATASET_RAW}._backfill_naturaleza_inicio"
 BASENAME_SQL = "REGEXP_EXTRACT(filename, r'[^/\\\\]+$')"
+
+
+def get_clients(credentials_path: str | None) -> tuple[bigquery.Client, storage.Client]:
+    """Service-account file if given, otherwise Application Default Credentials
+    (GOOGLE_APPLICATION_CREDENTIALS or `gcloud auth application-default login`)."""
+    if credentials_path:
+        creds = service_account.Credentials.from_service_account_file(
+            credentials_path, scopes=["https://www.googleapis.com/auth/cloud-platform"]
+        )
+        return (
+            bigquery.Client(credentials=creds, project=GCP_PROJECT_ID, location=BQ_LOCATION),
+            storage.Client(credentials=creds, project=GCP_PROJECT_ID),
+        )
+    return (
+        bigquery.Client(project=GCP_PROJECT_ID, location=BQ_LOCATION),
+        storage.Client(project=GCP_PROJECT_ID),
+    )
 
 
 def find_affected(bq: bigquery.Client, since: datetime) -> pd.DataFrame:
@@ -123,11 +139,14 @@ def apply_merge(bq: bigquery.Client, df: pd.DataFrame, since: datetime) -> int:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--since", default="2026-05-05", help="YYYY-MM-DD, imported_at lower bound (default: 2026-05-05)")
+    ap.add_argument("--credentials", default=os.getenv("GOOGLE_APPLICATION_CREDENTIALS"),
+                    help="service-account JSON (default: $GOOGLE_APPLICATION_CREDENTIALS, then ADC)")
+    ap.add_argument("--blank-list", metavar="FILE", help="write basenames of PDFs where both fields are still blank to FILE")
     ap.add_argument("--apply", action="store_true", help="write to BigQuery (default is a dry run)")
     args = ap.parse_args()
 
     since = datetime.strptime(args.since, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    bq, gcs = _get_bq_client(), _get_gcs_client()
+    bq, gcs = get_clients(args.credentials)
 
     affected = find_affected(bq, since)
     names = sorted(affected["basename"].dropna().unique())
@@ -151,6 +170,10 @@ def main() -> None:
     print(f"still blank (genuine?):   {len(df) - len(filled)}")
     print("\nsample:")
     print(filled.head(10).to_string(index=False))
+    blank = sorted(set(df["basename"]) - set(filled["basename"]))
+    if args.blank_list and blank:
+        Path(args.blank_list).write_text("\n".join(blank) + "\n")
+        print(f"\nWrote {len(blank)} blank basenames to {args.blank_list}")
     for label, items in (("MISSING", missing), ("FAILED", failed)):
         if items:
             print(f"\n{label} (first 10):")
