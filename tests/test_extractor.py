@@ -71,3 +71,23 @@ def test_extract_sample_pdf():
     assert row["llamante_problema"] == "A 8"
     assert row["llamante_naturaleza"] == "3"
     assert row["llamante_inicio"] == "4"
+
+
+def test_x_marks_in_naturaleza_and_inicio():
+    # lines from 383-Z.pdf and 372-V.pdf: the form has an X instead of a number
+    d = _parse("6.Problema D   10         7.Naturaleza X 8.Inicio X")
+    assert d["llamante_problema"] == "D 10"
+    assert d["llamante_naturaleza"] == "X"
+    assert d["llamante_inicio"] == "X"
+
+    d = _parse("6.Problema D   4         7.Naturaleza X 8.Inicio 0")
+    assert d["llamante_naturaleza"] == "X"
+    assert d["llamante_inicio"] == "0"
+
+
+def test_blank_values_with_pf_problems_stay_none():
+    # lines from 768-AC.pdf and 2030-AE.pdf: P/F problem listed, nothing for 7 and 8
+    d = _parse("6.Problema A   3   A   35   P   4 7.Naturaleza 8.Inicio")
+    assert d["llamante_problema"] == "A 3 A 35 P 4"
+    assert d["llamante_naturaleza"] is None
+    assert d["llamante_inicio"] is None

@@ -22,6 +22,20 @@ parsed as (
             r'\s+', ''
         ) as llamante_problema_3,
 
+        -- naturaleza (7) and inicio (8) are blank on forms where any of the up to 3
+        -- problem letters is P or F (in any position). They are expected only when
+        -- there is at least one letter and none of them is P or F. The letters are
+        -- read from the raw field because llamante_problema_1..3 are defined in this
+        -- same select.
+        (
+            array_length(regexp_extract_all(llamante_problema, r'([A-Z])\s+\d+')) > 0
+            and not exists(
+                select 1
+                from unnest(regexp_extract_all(llamante_problema, r'([A-Z])\s+\d+')) as letra
+                where letra in ('P', 'F')
+            )
+        ) as llamante_naturaleza_inicio_required,
+
         -- tercero_problema: up to 3 pairs
         regexp_replace(
             trim(regexp_extract(tercero_problema, r'([A-Z]\s+\d+)')),

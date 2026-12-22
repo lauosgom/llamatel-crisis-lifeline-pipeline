@@ -1,8 +1,13 @@
 # ingestion/extractor.py
 import pandas as pd
 import re
+import logging
 import pdfplumber
 import ftfy
+
+# pdfminer warns "Could not get FontBBox from font descriptor ..." on many PDFs.
+# It is harmless (text extraction is unaffected) and floods the output on big runs.
+logging.getLogger("pdfminer").setLevel(logging.ERROR)
 
 def _normalize(text: str) -> str:
     return ftfy.fix_text(text) if text else text
@@ -131,14 +136,15 @@ def _parse_lines(lines: list, num_pages: int) -> dict:
             if matches:
                 form_data["llamante_problema"] = " ".join(f"{l.upper()} {n}" for l, n in matches)
 
-            # fields 7 and 8 share the 6.Problema line
+            # fields 7 and 8 share the 6.Problema line. The value is a code number or
+            # an X mark (e.g. "7.Naturaleza X 8.Inicio 0"); keep the X as "X".
             for pattern, field in [
-                (r"7\.\s*Naturaleza\s*(\d+)(?=\s+8\.|\s*$)", "llamante_naturaleza"),
-                (r"8\.\s*Inicio\s*(\d+)(?=\s|$)", "llamante_inicio"),
+                (r"7\.\s*Naturaleza\s*(\d+|[Xx])(?=\s+8\.|\s*$)", "llamante_naturaleza"),
+                (r"8\.\s*Inicio\s*(\d+|[Xx])(?=\s|$)", "llamante_inicio"),
             ]:
                 m = re.search(pattern, line)
                 if m:
-                    form_data[field] = m.group(1)
+                    form_data[field] = m.group(1).upper()
 
         if any(f in line for f in ["9.Actitud ante el orientador", "10.Presentación", "11.Paralenguaje"]):
             for pattern, field in [

@@ -52,17 +52,24 @@ def get_clients(credentials_path: str | None) -> tuple[bigquery.Client, storage.
     )
 
 
-def find_affected(bq: bigquery.Client, since: datetime) -> pd.DataFrame:
-    """Rows imported since `since` where either field is still NULL."""
+def _window_params(since: datetime, until: datetime | None) -> list:
+    params = [bigquery.ScalarQueryParameter("since", "TIMESTAMP", since)]
+    if until is not None:
+        params.append(bigquery.ScalarQueryParameter("until", "TIMESTAMP", until))
+    return params
+
+
+def find_affected(bq: bigquery.Client, since: datetime, until: datetime | None = None) -> pd.DataFrame:
+    """Rows imported in [since, until) where either field is still NULL."""
+    until_sql = "AND imported_at < @until" if until is not None else ""
     sql = f"""
         SELECT {BASENAME_SQL} AS basename, imported_at
         FROM `{TARGET}`
         WHERE imported_at >= @since
+          {until_sql}
           AND (llamante_naturaleza IS NULL OR llamante_inicio IS NULL)
     """
-    job = bq.query(sql, job_config=bigquery.QueryJobConfig(
-        query_parameters=[bigquery.ScalarQueryParameter("since", "TIMESTAMP", since)]
-    ))
+    job = bq.query(sql, job_config=bigquery.QueryJobConfig(query_parameters=_window_params(since, until)))
     return job.result().to_dataframe()
 
 
@@ -106,7 +113,7 @@ def re_extract(basenames: list[str], blobs: dict) -> tuple[pd.DataFrame, list[st
     return df.drop_duplicates("basename"), missing, failed
 
 
-def apply_merge(bq: bigquery.Client, df: pd.DataFrame, since: datetime) -> int:
+def apply_merge(bq: bigquery.Client, df: pd.DataFrame, since: datetime, until: datetime | None = None) -> int:
     """Stage the results and fill only NULL cells in the target."""
     schema = [bigquery.SchemaField(c, "STRING") for c in df.columns]
     bq.load_table_from_dataframe(
@@ -116,11 +123,13 @@ def apply_merge(bq: bigquery.Client, df: pd.DataFrame, since: datetime) -> int:
         ),
     ).result()
 
+    until_sql = "AND T.imported_at < @until" if until is not None else ""
     sql = f"""
         MERGE `{TARGET}` T
         USING `{STAGING}` S
         ON {BASENAME_SQL.replace('filename', 'T.filename')} = S.basename
            AND T.imported_at >= @since
+           {until_sql}
         WHEN MATCHED AND (
             (T.llamante_naturaleza IS NULL AND S.llamante_naturaleza IS NOT NULL)
             OR (T.llamante_inicio IS NULL AND S.llamante_inicio IS NOT NULL)
@@ -128,9 +137,7 @@ def apply_merge(bq: bigquery.Client, df: pd.DataFrame, since: datetime) -> int:
             T.llamante_naturaleza = COALESCE(T.llamante_naturaleza, S.llamante_naturaleza),
             T.llamante_inicio     = COALESCE(T.llamante_inicio, S.llamante_inicio)
     """
-    job = bq.query(sql, job_config=bigquery.QueryJobConfig(
-        query_parameters=[bigquery.ScalarQueryParameter("since", "TIMESTAMP", since)]
-    ))
+    job = bq.query(sql, job_config=bigquery.QueryJobConfig(query_parameters=_window_params(since, until)))
     job.result()
     bq.delete_table(STAGING, not_found_ok=True)
     return job.num_dml_affected_rows
@@ -139,6 +146,7 @@ def apply_merge(bq: bigquery.Client, df: pd.DataFrame, since: datetime) -> int:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--since", default="2026-05-05", help="YYYY-MM-DD, imported_at lower bound (default: 2026-05-05)")
+    ap.add_argument("--until", default=None, help="YYYY-MM-DD, imported_at upper bound, exclusive (default: no upper bound)")
     ap.add_argument("--credentials", default=os.getenv("GOOGLE_APPLICATION_CREDENTIALS"),
                     help="service-account JSON (default: $GOOGLE_APPLICATION_CREDENTIALS, then ADC)")
     ap.add_argument("--blank-list", metavar="FILE", help="write basenames of PDFs where both fields are still blank to FILE")
@@ -146,11 +154,12 @@ def main() -> None:
     args = ap.parse_args()
 
     since = datetime.strptime(args.since, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    until = datetime.strptime(args.until, "%Y-%m-%d").replace(tzinfo=timezone.utc) if args.until else None
     bq, gcs = get_clients(args.credentials)
 
-    affected = find_affected(bq, since)
+    affected = find_affected(bq, since, until)
     names = sorted(affected["basename"].dropna().unique())
-    print(f"Rows with a NULL since {args.since}: {len(affected)} ({len(names)} distinct PDFs)")
+    print(f"Rows with a NULL in [{args.since}, {args.until or 'now'}): {len(affected)} ({len(names)} distinct PDFs)")
     if not names:
         return
 
@@ -186,7 +195,7 @@ def main() -> None:
         print("\nNothing to write.")
         return
 
-    updated = apply_merge(bq, filled, since)
+    updated = apply_merge(bq, filled, since, until)
     print(f"\nMERGE updated {updated} rows in {TARGET}")
 
 
