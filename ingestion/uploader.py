@@ -4,18 +4,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from google.cloud import storage
-from google.oauth2 import service_account
-from config.settings import GCS_BUCKET_NAME, GCS_PDF_PREFIX, GCS_CREDENTIALS_JSON
+from config.settings import GCS_BUCKET_NAME, GCS_PDF_PREFIX, GCP_PROJECT_ID
 from datetime import datetime
 import os
-import json
 
 
 def _get_client() -> storage.Client:
-    credentials = service_account.Credentials.from_service_account_file(
-        '/home/lauosgom/credentials.json'
-    )
-    return storage.Client(credentials=credentials)
+    # Application Default Credentials, as in warehouse/loader.py
+    return storage.Client(project=GCP_PROJECT_ID)
 
 
 def upload(pdf_path: str) -> str:

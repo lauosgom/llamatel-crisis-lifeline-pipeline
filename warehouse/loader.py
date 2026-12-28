@@ -6,18 +6,15 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from datetime import datetime, timezone
 import pandas as pd
 from google.cloud import bigquery
-from google.oauth2 import service_account
-from config.settings import GCS_CREDENTIALS_JSON, GCP_PROJECT_ID, BQ_DATASET_RAW, BQ_TABLE_CALLS, GCS_BUCKET_NAME, GCS_PDF_PREFIX, BQ_LOCATION
+from config.settings import GCP_PROJECT_ID, BQ_DATASET_RAW, BQ_TABLE_CALLS, GCS_BUCKET_NAME, GCS_PDF_PREFIX, BQ_LOCATION
 import os
 import json
 
 
 def _get_client() -> bigquery.Client:
-    credentials = service_account.Credentials.from_service_account_file(
-        '/home/lauosgom/credentials.json',
-        scopes=["https://www.googleapis.com/auth/cloud-platform"]
-    )
-    return bigquery.Client(credentials=credentials, project=GCP_PROJECT_ID, location=BQ_LOCATION)
+    # Application Default Credentials: the VM's service account, or
+    # GOOGLE_APPLICATION_CREDENTIALS when running elsewhere.
+    return bigquery.Client(project=GCP_PROJECT_ID, location=BQ_LOCATION)
 
 
 def _prepare_df(df: pd.DataFrame) -> pd.DataFrame:
@@ -74,8 +71,12 @@ def load(df: pd.DataFrame) -> None:
 
     # Check if record already exists
     filename = df["filename"].iloc[0]
-    query = f"SELECT COUNT(*) as count FROM `{table_id}` WHERE filename = '{filename}'"
-    result = client.query(query).result()
+    # filename comes from scraped page values, so pass it as a parameter
+    query = f"SELECT COUNT(*) as count FROM `{table_id}` WHERE filename = @filename"
+    query_config = bigquery.QueryJobConfig(
+        query_parameters=[bigquery.ScalarQueryParameter("filename", "STRING", filename)]
+    )
+    result = client.query(query, job_config=query_config).result()
     count = next(result)["count"]
 
     # pdf location in GCS - derive from filename

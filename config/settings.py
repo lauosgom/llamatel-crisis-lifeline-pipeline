@@ -11,7 +11,7 @@ BOT_USERNAME = os.getenv("BOT_USERNAME")
 BOT_PASSWORD = os.getenv("BOT_PASSWORD")
 
 # --- GCS ---
-GCS_CREDENTIALS_JSON = os.getenv("GCS_CREDENTIALS_JSON")
+# Google auth uses Application Default Credentials; no key is read from here.
 GCS_BUCKET_NAME = "singular-arbor-401018-calls-bucket"
 GCS_PDF_PREFIX = "llamatel/pdfs"
 

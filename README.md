@@ -76,14 +76,17 @@ my-project/
 ```
 ## How to run the project
 
+Before committing, install the secret scanner hook: `uvx pre-commit install`.
+
 ### Prerequisites
 - GCP account with billing enabled
-- GCP service account with BigQuery Admin, Storage Admin and Compute Admin roles
+- A GCP identity allowed to create the resources in `terraform/` (including service accounts and IAM bindings), used only for Terraform
+- The pipeline itself runs as the `llamatel-worker` service account created by Terraform, with access limited to its bucket and datasets
 
 ### 1. Clone the repository
 ```bash
-git clone https://github.com/lauosgom/data-engineering-zoomcamp-final-project.git
-cd data-engineering-zoomcamp-final-project
+git clone https://github.com/lauosgom/llamatel-crisis-lifeline-pipeline.git
+cd llamatel-crisis-lifeline-pipeline
 ```
 ### 2. Store GCP service account keys
 ```bash
@@ -108,144 +111,95 @@ Terraform will create a GCS Bucket (Datalake) named "singular-arbor-401018-calls
 Once your infrastructure is in place, you can move forward and connect to the virtual machine
 
 ## VM Setup Guide
-```bash
-#Note: The VM's external IP changes every time it's destroyed and recreated. Always check it with
-gcloud compute instances list
-```
 
-### 1. Get VM IP (local machine)
-```bash
-gcloud compute instances list # note the EXTERNAL_IP, e.g. 104.196.175.70
-export VM_IP=104.196.175.70  # set this for convenience
-```
+Security rules for this VM:
+- No inbound port other than SSH through Identity-Aware Proxy (IAP). Never expose port 4200: the Prefect server has no authentication.
+- No service account key files on the VM. It uses its attached service account.
 
-### 2. SSH into VM (local machine)
+### 1. Connect to the VM (local machine)
+Your account needs the IAP-secured Tunnel User, Compute OS Admin Login and Service Account User roles.
 ```bash
-gcloud compute ssh <worker-name> --zone <worker-zone> # check <worker-name> and <worker-region> in your terraform main
+gcloud compute ssh prefect-worker-v2 --zone us-east1-c --tunnel-through-iap
 ```
-### 3. Install system dependencies (run in VM)
+### 2. Install system dependencies (VM)
 ```bash
 sudo apt-get update -y
-sudo apt-get install -y python3-pip git curl tmux postgresql postgresql-contrib
-```
-### 4. Install uv (VM)
-```bash
-curl -Lsf https://astral.sh/uv/install.sh | sh
+sudo apt-get install -y git curl tmux postgresql postgresql-contrib
+curl -LsSf https://astral.sh/uv/install.sh | sh
 source $HOME/.local/bin/env
 ```
-
-### 5. Clone repo (VM)
+### 3. Clone the repo and check out the commit to deploy (VM)
 ```bash
-git clone https://github.com/lauosgom/data-engineering-zoomcamp-final-project.git
-cd data-engineering-zoomcamp-final-project
+cd ~
+git clone https://github.com/lauosgom/llamatel-crisis-lifeline-pipeline.git
+cd llamatel-crisis-lifeline-pipeline
+git checkout <full-commit-sha>
 ```
-### 6. Install project dependencies (VM)
+### 4. Install project dependencies (VM)
 ```bash
 uv sync
-```
-### 7. Install Playwright browsers for the scraper (VM)
-```bash
 uv run playwright install chromium
 uv run playwright install-deps chromium
-```
-### 8. Install asyncpg (VM)
-```bash
 uv add asyncpg
+(cd transform && uv sync)
 ```
-### 9. Copy .env file (local machine)
+### 5. Create .env (VM)
+It holds only the web login. Use a new password, not one used before the incident.
 ```bash
-gcloud compute scp /home/lauosgom/anomaly/data-engineering-zoomcamp-final-project/.env prefect-worker:~/data-engineering-zoomcamp-final-project/.env --zone us-east1-c
+install -m 600 .env.example .env
+nano .env
 ```
-### 10. Set up dbt (VM)
-```bash
-cd /home/lauosgom/data-engineering-zoomcamp-final-project/transform
-uv add dbt-bigquery
-cd ..
-```
-### 11. Set up dbt profiles (VM)
+### 6. Set up the dbt profile (VM)
 ```bash
 mkdir -p ~/.dbt
 cat > ~/.dbt/profiles.yml << 'EOF'
 llamatel_calls:
   outputs:
     dev:
+      type: bigquery
+      method: oauth
+      project: singular-arbor-401018
       dataset: marts
-      job_execution_timeout_seconds: 300
-      job_retries: 1
-      method: service-account-json
-      keyfile_json:
-        type: service_account
-        project_id: singular-arbor-401018
-        private_key_id: "{{ env_var('BQ_PRIVATE_KEY_ID') }}"
-        private_key: "{{ env_var('BQ_PRIVATE_KEY') }}"
-        client_email: "{{ env_var('BQ_CLIENT_EMAIL') }}"
-        client_id: "{{ env_var('BQ_CLIENT_ID') }}"
-        auth_uri: https://accounts.google.com/o/oauth2/auth
-        token_uri: https://oauth2.googleapis.com/token
       location: US
       priority: interactive
-      project: singular-arbor-401018
       threads: 1
-      type: bigquery
+      job_execution_timeout_seconds: 300
+      job_retries: 1
   target: dev
 EOF
 ```
-The e2-micro only has 1GB of RAM. When processes need more memory than available, Linux either crashes them or slows to a crawl. A swap file is a section of disk that acts as overflow memory — when RAM fills up, Linux moves less-used data to disk temporarily.
-### 12. Set up swap file (VM)
+### 7. Set up PostgreSQL for Prefect (VM)
 ```bash
-# check if already exists
-swapon --show
-
-# if not, create it
-sudo fallocate -l 1G /swapfile
-sudo chmod 600 /swapfile
-sudo mkswap /swapfile
-sudo swapon /swapfile
-echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
-```
-Prefect uses a database to store flow runs, task states, logs and deployment metadata. By default it uses SQLite, which is a simple file-based database. SQLite works fine for single-user desktop apps but has a critical limitation: it uses file-level locking, meaning only one process can write to it at a time. PostgreSQL handles concurrent connections properly — multiple processes can read and write simultaneously without locking. It's the production-grade choice for Prefect even on a small VM.
-### 13. Set up PostgreSQL for Prefect (VM)
-```bash
-sudo systemctl start postgresql
-sudo systemctl enable postgresql
-sudo -u postgres psql -c "CREATE USER prefect WITH PASSWORD 'prefect';"
+sudo systemctl enable --now postgresql
+DB_PASS=$(openssl rand -hex 24)
+sudo -u postgres psql -c "CREATE USER prefect WITH PASSWORD '$DB_PASS';"
 sudo -u postgres psql -c "CREATE DATABASE prefect OWNER prefect;"
+.venv/bin/prefect config set PREFECT_API_DATABASE_CONNECTION_URL="postgresql+asyncpg://prefect:$DB_PASS@localhost/prefect"
+chmod 600 ~/.prefect/profiles.toml
+unset DB_PASS
 ```
-### 14. Start Prefect server (VM)
-Replace YOUR_VM_IP with the actual external IP from Step 1:
+### 8. Start the Prefect server, on localhost only (VM)
 ```bash
-tmux new-session -d -s prefect-server
-tmux send-keys -t prefect-server 'cd /home/lauosgom/data-engineering-zoomcamp-final-project && PREFECT_UI_API_URL=http://YOUR_VM_IP:4200/api PREFECT_API_DATABASE_CONNECTION_URL="postgresql+asyncpg://prefect:prefect@localhost/prefect" .venv/bin/prefect server start --host 0.0.0.0' Enter
+tmux new-session -d -s prefect-server '.venv/bin/prefect server start --host 127.0.0.1'
 sleep 10
 ```
-### 15. Create work pool (VM)
+### 9. Create the work pool and start the worker (VM)
 ```bash
-cd /home/lauosgom/data-engineering-zoomcamp-final-project
-PREFECT_API_URL=http://127.0.0.1:4200/api .venv/bin/prefect work-pool create my-work-pool --type process
+export PREFECT_API_URL=http://127.0.0.1:4200/api
+.venv/bin/prefect work-pool create my-work-pool --type process
+tmux new-session -d -s prefect-worker 'PREFECT_API_URL=http://127.0.0.1:4200/api .venv/bin/prefect worker start --pool my-work-pool'
 ```
-### 16. Start worker (VM)
+### 10. Deploy the flow (VM)
 ```bash
-tmux new-session -d -s prefect-worker
-tmux send-keys -t prefect-worker 'cd /home/lauosgom/data-engineering-zoomcamp-final-project && export $(grep -v "^#" .env | grep -v "GCS_CREDENTIALS_JSON" | grep -v "BQ_PRIVATE_KEY" | xargs) && export GCS_CREDENTIALS_JSON="$(grep GCS_CREDENTIALS_JSON .env | cut -d= -f2-)" && export BQ_PRIVATE_KEY="$(grep BQ_PRIVATE_KEY .env | cut -d= -f2-)" && PREFECT_API_URL=http://127.0.0.1:4200/api .venv/bin/prefect worker start --pool my-work-pool' Enter
+DEPLOY_COMMIT=$(git rev-parse HEAD) .venv/bin/python orchestration/deployments/deployment.py
 ```
-### 17. Deploy the flow (VM)
+To release a change, check out the reviewed commit in `~/llamatel-crisis-lifeline-pipeline` (dbt runs from there) and run this step again.
+
+### 11. Open the UI (local machine)
 ```bash
-cd /home/lauosgom/data-engineering-zoomcamp-final-project
-PREFECT_API_URL=http://127.0.0.1:4200/api .venv/bin/python orchestration/deployments/deployment.py
+gcloud compute ssh prefect-worker-v2 --zone us-east1-c --tunnel-through-iap -- -L 4200:127.0.0.1:4200
 ```
-### 18.C onnect local machine to VM's Prefect server (local machine)
-Replace YOUR_VM_IP with the actual external IP:
-```bash
-cd /home/lauosgom/anomaly
-uv run --project data-engineering-zoomcamp-final-project prefect config set PREFECT_API_URL=http://YOUR_VM_IP:4200/api
-uv run --project data-engineering-zoomcamp-final-project prefect config unset PREFECT_SERVER_ALLOW_EPHEMERAL_MODE
-```
-### 19. Verify connection (local machine)
-```bash
-uv run --project data-engineering-zoomcamp-final-project prefect deployment ls
-```
-### Step 20 — Open UI in browser
-http://YOUR_VM_IP:4200
+Then browse to http://127.0.0.1:4200
 
 If everything work, you can see the deployment in your browser
 <img width="3801" height="631" alt="image" src="https://github.com/user-attachments/assets/1c750ee4-6088-425f-afaa-5014752a2464" />
