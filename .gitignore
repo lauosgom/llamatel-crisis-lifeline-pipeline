@@ -60,3 +60,4 @@ __pycache__/
 profiles.yml
 .env.*
 !.env.example
+.streamlit/secrets.toml
