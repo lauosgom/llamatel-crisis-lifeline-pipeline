@@ -55,3 +55,9 @@ blank_pdfs/
 # Python bytecode
 __pycache__/
 *.pyc
+
+# credentials
+profiles.yml
+.env.*
+!.env.example
+.streamlit/secrets.toml

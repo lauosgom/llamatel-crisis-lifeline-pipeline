@@ -16,8 +16,19 @@ provider "google" {
 resource "google_storage_bucket" "calls-bucket" {
   name          = var.gcs_bucket_name
   location      = var.location
-  force_destroy = true
   storage_class = var.gs_storage_class
+
+  uniform_bucket_level_access = true
+  public_access_prevention    = "enforced"
+
+  # Overwritten and deleted objects stay recoverable
+  versioning {
+    enabled = true
+  }
+
+  soft_delete_policy {
+    retention_duration_seconds = 2592000 # 30 days
+  }
 
   lifecycle_rule {
     condition {
@@ -30,39 +41,34 @@ resource "google_storage_bucket" "calls-bucket" {
 }
 
 resource "google_bigquery_dataset" "raw" {
-  dataset_id                 = "raw"
-  location                   = var.location
-  delete_contents_on_destroy = true
+  dataset_id = "raw"
+  location   = var.location
 }
 
 resource "google_bigquery_dataset" "staging" {
-  dataset_id                 = "staging"
-  location                   = var.location
-  delete_contents_on_destroy = true
+  dataset_id = "staging"
+  location   = var.location
 }
 
 resource "google_bigquery_dataset" "intermediate" {
-  dataset_id                 = "intermediate"
-  location                   = var.location
-  delete_contents_on_destroy = true
+  dataset_id = "intermediate"
+  location   = var.location
 }
 
 resource "google_bigquery_dataset" "seeds" {
-  dataset_id                 = "seeds"
-  location                   = var.location
-  delete_contents_on_destroy = true
+  dataset_id = "seeds"
+  location   = var.location
 }
 
 resource "google_bigquery_dataset" "marts" {
-  dataset_id                 = "marts"
-  location                   = var.location
-  delete_contents_on_destroy = true
+  dataset_id = "marts"
+  location   = var.location
 }
 
 resource "google_bigquery_table" "table-test-yellow" {
   dataset_id          = "raw"
   table_id            = "llamatel-llamadas"
-  deletion_protection = false
+  deletion_protection = true
   depends_on          = [google_bigquery_dataset.raw]
 
   time_partitioning {
@@ -354,8 +360,79 @@ EOF
 
 # --- Compute Engine VM for Prefect worker ---
 
-resource "google_compute_instance" "prefect-worker" {
-  name         = "prefect-worker"
+# The old VM was compromised. Drop it from state without destroying it, so its
+# disk stays available as evidence.
+removed {
+  from = google_compute_instance.prefect-worker
+
+  lifecycle {
+    destroy = false
+  }
+}
+
+# Own network, so the open SSH and RDP rules of the "default" network do not apply
+resource "google_compute_network" "pipeline" {
+  name                    = "llamatel-pipeline"
+  auto_create_subnetworks = false
+}
+
+resource "google_compute_subnetwork" "pipeline" {
+  name          = "llamatel-pipeline-${var.region}"
+  region        = var.region
+  network       = google_compute_network.pipeline.id
+  ip_cidr_range = "10.10.0.0/24"
+}
+
+# The only inbound rule: SSH through Identity-Aware Proxy.
+# The Prefect UI is reached through an SSH tunnel.
+resource "google_compute_firewall" "iap-ssh" {
+  name    = "allow-iap-ssh-llamatel"
+  network = google_compute_network.pipeline.id
+
+  allow {
+    protocol = "tcp"
+    ports    = ["22"]
+  }
+
+  target_tags   = ["prefect-worker"]
+  source_ranges = ["35.235.240.0/20"]
+}
+
+resource "google_service_account" "worker" {
+  account_id   = "llamatel-worker"
+  display_name = "Llamatel pipeline worker"
+}
+
+resource "google_project_iam_member" "worker" {
+  for_each = toset(["roles/bigquery.jobUser", "roles/logging.logWriter"])
+
+  project = var.project_id
+  role    = each.value
+  member  = "serviceAccount:${google_service_account.worker.email}"
+}
+
+resource "google_bigquery_dataset_iam_member" "worker" {
+  for_each = {
+    raw          = google_bigquery_dataset.raw.dataset_id
+    staging      = google_bigquery_dataset.staging.dataset_id
+    intermediate = google_bigquery_dataset.intermediate.dataset_id
+    seeds        = google_bigquery_dataset.seeds.dataset_id
+    marts        = google_bigquery_dataset.marts.dataset_id
+  }
+
+  dataset_id = each.value
+  role       = "roles/bigquery.dataEditor"
+  member     = "serviceAccount:${google_service_account.worker.email}"
+}
+
+resource "google_storage_bucket_iam_member" "worker" {
+  bucket = google_storage_bucket.calls-bucket.name
+  role   = "roles/storage.objectUser"
+  member = "serviceAccount:${google_service_account.worker.email}"
+}
+
+resource "google_compute_instance" "prefect-worker-v2" {
+  name         = "prefect-worker-v2"
   machine_type = "e2-micro"
   zone         = "${var.region}-c"
 
@@ -367,148 +444,134 @@ resource "google_compute_instance" "prefect-worker" {
   }
 
   network_interface {
-    network = "default"
-    access_config {} # gives the VM a public IP
+    subnetwork = google_compute_subnetwork.pipeline.id
+    access_config {} # outbound internet; inbound is limited by the firewall
+  }
+
+  service_account {
+    email  = google_service_account.worker.email
+    scopes = ["cloud-platform"]
+  }
+
+  shielded_instance_config {
+    enable_secure_boot = true
+  }
+
+  metadata = {
+    enable-oslogin         = "TRUE"
+    block-project-ssh-keys = "TRUE"
   }
 
   metadata_startup_script = <<-EOF
     #!/bin/bash
     apt-get update -y
-    apt-get install -y python3-pip python3-venv git
-
-    # install uv
-    curl -Lsf https://astral.sh/uv/install.sh | sh
-    export PATH="$HOME/.local/bin:$PATH"
+    apt-get install -y python3-pip python3-venv git unattended-upgrades
 
     # swap file for Chromium memory headroom
-    fallocate -l 1G /swapfile
-    chmod 600 /swapfile
-    mkswap /swapfile
-    swapon /swapfile
-    echo '/swapfile none swap sw 0 0' >> /etc/fstab
+    if [ ! -f /swapfile ]; then
+      fallocate -l 1G /swapfile
+      chmod 600 /swapfile
+      mkswap /swapfile
+      swapon /swapfile
+      echo '/swapfile none swap sw 0 0' >> /etc/fstab
+    fi
   EOF
 
   tags = ["prefect-worker"]
 }
 
-resource "google_compute_firewall" "prefect-worker-ssh" {
-  name    = "allow-ssh-prefect-worker"
-  network = "default"
-
-  allow {
-    protocol = "tcp"
-    ports    = ["22"]
-  }
-
-  target_tags   = ["prefect-worker"]
-  source_ranges = ["0.0.0.0/0"]
-}
-
-resource "google_compute_firewall" "prefect-server" {
-  name    = "allow-prefect-server"
-  network = "default"
-
-  allow {
-    protocol = "tcp"
-    ports    = ["4200"]
-  }
-
-  target_tags   = ["prefect-worker"]
-  source_ranges = ["0.0.0.0/0"]
-}
-
 resource "google_bigquery_table" "table-firebase" {
   dataset_id          = "raw"
   table_id            = "llamatel_llamadas_firebase"
-  deletion_protection = false
+  deletion_protection = true
   depends_on          = [google_bigquery_dataset.raw]
 
   schema = jsonencode([
     # 1. General Call Metadata
-    { name = "L_ID_Llamada",               type = "STRING",    mode = "NULLABLE" },
-    { name = "L_Orientador",               type = "STRING",    mode = "NULLABLE" },
-    { name = "L_Codigo_Orientador",        type = "STRING",    mode = "NULLABLE" },
-    { name = "OrientadorUid",              type = "STRING",    mode = "NULLABLE" },
-    { name = "L_Fecha",                    type = "STRING",    mode = "NULLABLE" },
-    { name = "L_Hora",                     type = "STRING",    mode = "NULLABLE" },
-    { name = "L_Medio_Contacto",           type = "STRING",    mode = "NULLABLE" },
-    { name = "L_Como_Conoce",             type = "STRING",    mode = "NULLABLE" },
-    { name = "CreatedAt",                  type = "TIMESTAMP", mode = "NULLABLE" },
+    { name = "L_ID_Llamada", type = "STRING", mode = "NULLABLE" },
+    { name = "L_Orientador", type = "STRING", mode = "NULLABLE" },
+    { name = "L_Codigo_Orientador", type = "STRING", mode = "NULLABLE" },
+    { name = "OrientadorUid", type = "STRING", mode = "NULLABLE" },
+    { name = "L_Fecha", type = "STRING", mode = "NULLABLE" },
+    { name = "L_Hora", type = "STRING", mode = "NULLABLE" },
+    { name = "L_Medio_Contacto", type = "STRING", mode = "NULLABLE" },
+    { name = "L_Como_Conoce", type = "STRING", mode = "NULLABLE" },
+    { name = "CreatedAt", type = "TIMESTAMP", mode = "NULLABLE" },
 
     # 2. User Data (Llamante)
-    { name = "U_Sexo",                     type = "STRING",    mode = "NULLABLE" },
-    { name = "U_Edad",                     type = "STRING",    mode = "NULLABLE" },
-    { name = "U_Estado_Civil",             type = "STRING",    mode = "NULLABLE" },
-    { name = "U_Convive",                  type = "STRING",    mode = "NULLABLE" },
-    { name = "U_Asiduidad",                type = "STRING",    mode = "NULLABLE" },
-    { name = "U_Naturaleza",               type = "STRING",    mode = "NULLABLE" },
-    { name = "U_Inicio",                   type = "STRING",    mode = "NULLABLE" },
-    { name = "U_Actitud_Orientador",       type = "STRING",    mode = "NULLABLE" },
-    { name = "U_Presentacion",             type = "STRING",    mode = "NULLABLE" },
-    { name = "U_Paralenguaje",             type = "STRING",    mode = "NULLABLE" },
-    { name = "U_Procedencia",              type = "STRING",    mode = "NULLABLE" },
-    { name = "U_Peticion",                 type = "STRING",    mode = "NULLABLE" },
-    { name = "U_Actitud_Problema_1",       type = "STRING",    mode = "NULLABLE" },
-    { name = "U_Actitud_Problema_2",       type = "STRING",    mode = "NULLABLE" },
-    { name = "U_Cond_Socioeconomica",      type = "STRING",    mode = "NULLABLE" },
+    { name = "U_Sexo", type = "STRING", mode = "NULLABLE" },
+    { name = "U_Edad", type = "STRING", mode = "NULLABLE" },
+    { name = "U_Estado_Civil", type = "STRING", mode = "NULLABLE" },
+    { name = "U_Convive", type = "STRING", mode = "NULLABLE" },
+    { name = "U_Asiduidad", type = "STRING", mode = "NULLABLE" },
+    { name = "U_Naturaleza", type = "STRING", mode = "NULLABLE" },
+    { name = "U_Inicio", type = "STRING", mode = "NULLABLE" },
+    { name = "U_Actitud_Orientador", type = "STRING", mode = "NULLABLE" },
+    { name = "U_Presentacion", type = "STRING", mode = "NULLABLE" },
+    { name = "U_Paralenguaje", type = "STRING", mode = "NULLABLE" },
+    { name = "U_Procedencia", type = "STRING", mode = "NULLABLE" },
+    { name = "U_Peticion", type = "STRING", mode = "NULLABLE" },
+    { name = "U_Actitud_Problema_1", type = "STRING", mode = "NULLABLE" },
+    { name = "U_Actitud_Problema_2", type = "STRING", mode = "NULLABLE" },
+    { name = "U_Cond_Socioeconomica", type = "STRING", mode = "NULLABLE" },
 
     # 3. User Problems
-    { name = "U_Problematica_1",           type = "STRING",    mode = "NULLABLE" },
-    { name = "U_Problema_1",               type = "STRING",    mode = "NULLABLE" },
-    { name = "U_Problematica_2",           type = "STRING",    mode = "NULLABLE" },
-    { name = "U_Problema_2",               type = "STRING",    mode = "NULLABLE" },
-    { name = "U_Problematica_3",           type = "STRING",    mode = "NULLABLE" },
-    { name = "U_Problema_3",               type = "STRING",    mode = "NULLABLE" },
+    { name = "U_Problematica_1", type = "STRING", mode = "NULLABLE" },
+    { name = "U_Problema_1", type = "STRING", mode = "NULLABLE" },
+    { name = "U_Problematica_2", type = "STRING", mode = "NULLABLE" },
+    { name = "U_Problema_2", type = "STRING", mode = "NULLABLE" },
+    { name = "U_Problematica_3", type = "STRING", mode = "NULLABLE" },
+    { name = "U_Problema_3", type = "STRING", mode = "NULLABLE" },
 
     # 4. Third-Party Data (Tercero)
-    { name = "T_Sexo_Tercero",             type = "STRING",    mode = "NULLABLE" },
-    { name = "T_Edad_Tercero",             type = "STRING",    mode = "NULLABLE" },
-    { name = "T_Estado_Civil_Tercero",     type = "STRING",    mode = "NULLABLE" },
-    { name = "T_Convive",                  type = "STRING",    mode = "NULLABLE" },
-    { name = "T_Relacion",                 type = "STRING",    mode = "NULLABLE" },
-    { name = "T_Problematica_1",           type = "STRING",    mode = "NULLABLE" },
-    { name = "T_Problema_1",               type = "STRING",    mode = "NULLABLE" },
-    { name = "T_Problematica_2",           type = "STRING",    mode = "NULLABLE" },
-    { name = "T_Problema_2",               type = "STRING",    mode = "NULLABLE" },
-    { name = "T_Problematica_3",           type = "STRING",    mode = "NULLABLE" },
-    { name = "T_Problema_3",               type = "STRING",    mode = "NULLABLE" },
-    { name = "T_Actitud_Problema_1",       type = "STRING",    mode = "NULLABLE" },
-    { name = "T_Actitud_Problema_2",       type = "STRING",    mode = "NULLABLE" },
+    { name = "T_Sexo_Tercero", type = "STRING", mode = "NULLABLE" },
+    { name = "T_Edad_Tercero", type = "STRING", mode = "NULLABLE" },
+    { name = "T_Estado_Civil_Tercero", type = "STRING", mode = "NULLABLE" },
+    { name = "T_Convive", type = "STRING", mode = "NULLABLE" },
+    { name = "T_Relacion", type = "STRING", mode = "NULLABLE" },
+    { name = "T_Problematica_1", type = "STRING", mode = "NULLABLE" },
+    { name = "T_Problema_1", type = "STRING", mode = "NULLABLE" },
+    { name = "T_Problematica_2", type = "STRING", mode = "NULLABLE" },
+    { name = "T_Problema_2", type = "STRING", mode = "NULLABLE" },
+    { name = "T_Problematica_3", type = "STRING", mode = "NULLABLE" },
+    { name = "T_Problema_3", type = "STRING", mode = "NULLABLE" },
+    { name = "T_Actitud_Problema_1", type = "STRING", mode = "NULLABLE" },
+    { name = "T_Actitud_Problema_2", type = "STRING", mode = "NULLABLE" },
 
     # 5. Related Person (Relacionado)
-    { name = "R_Sexo_Relacionado",         type = "STRING",    mode = "NULLABLE" },
-    { name = "R_Edad_Relacionado",         type = "STRING",    mode = "NULLABLE" },
-    { name = "R_Estado_Civil_Relacionado", type = "STRING",    mode = "NULLABLE" },
-    { name = "R_Convive",                  type = "STRING",    mode = "NULLABLE" },
-    { name = "R_Relacion",                 type = "STRING",    mode = "NULLABLE" },
-    { name = "R_Problematica_1",           type = "STRING",    mode = "NULLABLE" },
-    { name = "R_Problema_1",               type = "STRING",    mode = "NULLABLE" },
-    { name = "R_Problematica_2",           type = "STRING",    mode = "NULLABLE" },
-    { name = "R_Problema_2",               type = "STRING",    mode = "NULLABLE" },
-    { name = "R_Problematica_3",           type = "STRING",    mode = "NULLABLE" },
-    { name = "R_Problema_3",               type = "STRING",    mode = "NULLABLE" },
+    { name = "R_Sexo_Relacionado", type = "STRING", mode = "NULLABLE" },
+    { name = "R_Edad_Relacionado", type = "STRING", mode = "NULLABLE" },
+    { name = "R_Estado_Civil_Relacionado", type = "STRING", mode = "NULLABLE" },
+    { name = "R_Convive", type = "STRING", mode = "NULLABLE" },
+    { name = "R_Relacion", type = "STRING", mode = "NULLABLE" },
+    { name = "R_Problematica_1", type = "STRING", mode = "NULLABLE" },
+    { name = "R_Problema_1", type = "STRING", mode = "NULLABLE" },
+    { name = "R_Problematica_2", type = "STRING", mode = "NULLABLE" },
+    { name = "R_Problema_2", type = "STRING", mode = "NULLABLE" },
+    { name = "R_Problematica_3", type = "STRING", mode = "NULLABLE" },
+    { name = "R_Problema_3", type = "STRING", mode = "NULLABLE" },
 
     # 6. Call Outcome & Advisor Evaluation
-    { name = "L_Llamada_Derivada",         type = "STRING",    mode = "NULLABLE" },
-    { name = "L_Resultado",                type = "STRING",    mode = "NULLABLE" },
-    { name = "L_Duracion",                 type = "STRING",    mode = "NULLABLE" },
-    { name = "O_Clave",                    type = "STRING",    mode = "NULLABLE" },
-    { name = "O_Autoevaluacion",           type = "STRING",    mode = "NULLABLE" },
-    { name = "O_Volvera_Llamar",           type = "STRING",    mode = "NULLABLE" },
-    { name = "O_Nivel_Ayuda_1",            type = "STRING",    mode = "NULLABLE" },
-    { name = "O_Nivel_Ayuda_2",            type = "STRING",    mode = "NULLABLE" },
-    { name = "O_Sentimientos_1",           type = "STRING",    mode = "NULLABLE" },
-    { name = "O_Sentimientos_2",           type = "STRING",    mode = "NULLABLE" },
-    { name = "O_Sentimientos_3",           type = "STRING",    mode = "NULLABLE" },
-    { name = "O_Actitud_Equivocada_1",     type = "STRING",    mode = "NULLABLE" },
-    { name = "O_Actitud_Equivocada_2",     type = "STRING",    mode = "NULLABLE" },
-    { name = "O_Satisfaccion_1",           type = "STRING",    mode = "NULLABLE" },
-    { name = "O_Satisfaccion_2",           type = "STRING",    mode = "NULLABLE" },
-    { name = "L_Sintesis",                 type = "STRING",    mode = "NULLABLE" },
+    { name = "L_Llamada_Derivada", type = "STRING", mode = "NULLABLE" },
+    { name = "L_Resultado", type = "STRING", mode = "NULLABLE" },
+    { name = "L_Duracion", type = "STRING", mode = "NULLABLE" },
+    { name = "O_Clave", type = "STRING", mode = "NULLABLE" },
+    { name = "O_Autoevaluacion", type = "STRING", mode = "NULLABLE" },
+    { name = "O_Volvera_Llamar", type = "STRING", mode = "NULLABLE" },
+    { name = "O_Nivel_Ayuda_1", type = "STRING", mode = "NULLABLE" },
+    { name = "O_Nivel_Ayuda_2", type = "STRING", mode = "NULLABLE" },
+    { name = "O_Sentimientos_1", type = "STRING", mode = "NULLABLE" },
+    { name = "O_Sentimientos_2", type = "STRING", mode = "NULLABLE" },
+    { name = "O_Sentimientos_3", type = "STRING", mode = "NULLABLE" },
+    { name = "O_Actitud_Equivocada_1", type = "STRING", mode = "NULLABLE" },
+    { name = "O_Actitud_Equivocada_2", type = "STRING", mode = "NULLABLE" },
+    { name = "O_Satisfaccion_1", type = "STRING", mode = "NULLABLE" },
+    { name = "O_Satisfaccion_2", type = "STRING", mode = "NULLABLE" },
+    { name = "L_Sintesis", type = "STRING", mode = "NULLABLE" },
 
     # Row metadata
-    { name = "document_id",               type = "STRING",    mode = "NULLABLE" },
-    { name = "last_updated",              type = "TIMESTAMP", mode = "NULLABLE" },
+    { name = "document_id", type = "STRING", mode = "NULLABLE" },
+    { name = "last_updated", type = "TIMESTAMP", mode = "NULLABLE" },
   ])
 }
 
@@ -516,7 +579,7 @@ resource "google_bigquery_table" "table-firebase-changelog" {
   project             = "singular-arbor-401018"
   dataset_id          = "raw"
   table_id            = "llamatel_llamadas_firebase_raw_changelog"
-  deletion_protection = false
+  deletion_protection = true
   depends_on          = [google_bigquery_dataset.raw]
 
   schema = jsonencode([
@@ -534,7 +597,7 @@ resource "google_bigquery_table" "table-lists-firebase" {
   project             = "singular-arbor-401018"
   dataset_id          = "raw"
   table_id            = "llamatel_lists_firebase"
-  deletion_protection = false
+  deletion_protection = true
   depends_on          = [google_bigquery_dataset.raw]
 
   schema = jsonencode([
@@ -551,7 +614,7 @@ resource "google_bigquery_table" "table-lists-changelog" {
   project             = "singular-arbor-401018"
   dataset_id          = "raw"
   table_id            = "llamatel_lists_firebase_raw_changelog"
-  deletion_protection = false
+  deletion_protection = true
   depends_on          = [google_bigquery_dataset.raw]
 
   schema = jsonencode([
@@ -570,7 +633,7 @@ resource "google_bigquery_table_iam_binding" "lists-changelog-iam" {
   dataset_id = "raw"
   table_id   = "llamatel_lists_firebase_raw_changelog"
   role       = "roles/bigquery.dataOwner"
-  members    = [
+  members = [
     "serviceAccount:ext-firestore-bigquery-export@telespantgrav.iam.gserviceaccount.com"
   ]
   depends_on = [google_bigquery_table.table-lists-changelog]
